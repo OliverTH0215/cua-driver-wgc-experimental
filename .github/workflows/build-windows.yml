@@ -1,0 +1,215 @@
+
+name: Build CUA Driver 0.52.0 WGC Experimental
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-2025
+    timeout-minutes: 120
+
+    env:
+      CARGO_NET_RETRY: "5"
+      CARGO_HTTP_TIMEOUT: "120"
+      CUA_TELEMETRY: "0"
+      DO_NOT_TRACK: "1"
+
+    steps:
+
+      - name: Checkout official CUA Driver 0.52.0
+        uses: actions/checkout@v4
+        with:
+          repository: trycua/cua
+          ref: cua-driver-rs-v0.52.0
+          path: upstream
+          persist-credentials: false
+
+      - name: Verify source version
+        shell: pwsh
+        run: |
+          git -C upstream rev-parse HEAD
+
+          Get-Content `
+            upstream/libs/cua-driver/rust/rust-toolchain.toml
+
+          Get-Content `
+            upstream/libs/cua-driver/rust/Cargo.toml
+
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.97.1 `
+            --profile minimal `
+            --component rustfmt `
+            --target x86_64-pc-windows-msvc
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Rust installation failed"
+          }
+
+          rustc +1.97.1 --version
+          cargo +1.97.1 --version
+
+      - name: Apply minimal WGC-first patch
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+
+          path = Path(
+              "upstream/libs/cua-driver/rust/"
+              "crates/platform-windows/src/capture.rs"
+          )
+
+          source = path.read_text(encoding="utf-8")
+
+          anchor = (
+              "fn screenshot_window_mapped(hwnd: u64) "
+              "-> Result<(Vec<u8>, bool, Option<FrameGeometry>)> {"
+          )
+
+          patch = r'''
+              // WGC-first experimental patch.
+              // Inspired by trycua/cua PR #3342.
+              // Preserve the original legacy fallback.
+
+              match crate::wgc::screenshot_window_via_wgc(hwnd) {
+                  Ok((pixels, width, height)) => {
+                      eprintln!(
+                          "[WGC-EXPERIMENT] WGC capture succeeded: {}x{}",
+                          width, height
+                      );
+
+                      return Ok((
+                          cua_driver_core::image_utils::encode_bgra_to_png(
+                              &pixels, width, height
+                          )?,
+                          false,
+                          None,
+                      ));
+                  }
+                  Err(error) => {
+                      eprintln!(
+                          "[WGC-EXPERIMENT] Legacy fallback: {}",
+                          error
+                      );
+                  }
+              }
+
+          '''
+
+          if source.count(anchor) != 1:
+              raise RuntimeError(
+                  "Expected source signature not found exactly once. "
+                  "Patch aborted."
+              )
+
+          if "[WGC-EXPERIMENT]" in source:
+              raise RuntimeError("Patch already applied")
+
+          source = source.replace(
+              anchor,
+              anchor + "\n" + patch,
+              1
+          )
+
+          path.write_text(source, encoding="utf-8", newline="\n")
+
+          print("WGC-first patch applied successfully.")
+          '@ | python -
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Patch failed"
+          }
+
+          git -C upstream diff --check
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Git diff validation failed"
+          }
+
+          git -C upstream diff --stat
+          git -C upstream diff
+
+      - name: Build Windows x64 experimental driver
+        working-directory: upstream/libs/cua-driver/rust
+        shell: pwsh
+        run: |
+          cargo +1.97.1 build `
+            --locked `
+            --release `
+            --package cua-driver `
+            --bin cua-driver `
+            --target x86_64-pc-windows-msvc
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cargo build failed"
+          }
+
+      - name: Verify executable and package artifact
+        shell: pwsh
+        run: |
+          $exe = "upstream/libs/cua-driver/rust/target/x86_64-pc-windows-msvc/release/cua-driver.exe"
+
+          if (-not (Test-Path $exe)) {
+            throw "Compiled executable not found"
+          }
+
+          & $exe --version
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Executable smoke test failed"
+          }
+
+          New-Item -ItemType Directory `
+            -Path artifact -Force | Out-Null
+
+          Copy-Item $exe artifact/cua-driver.exe
+
+          Copy-Item upstream/LICENSE.md `
+            artifact/LICENSE.md
+
+          Copy-Item `
+            upstream/libs/cua-driver/rust/THIRD_PARTY_NOTICES.md `
+            artifact/THIRD_PARTY_NOTICES.md
+
+          $hash = (
+            Get-FileHash artifact/cua-driver.exe `
+              -Algorithm SHA256
+          ).Hash
+
+          "$hash  cua-driver.exe" |
+            Set-Content artifact/SHA256.txt
+
+          git -C upstream rev-parse HEAD |
+            Set-Content artifact/SOURCE_COMMIT.txt
+
+          $patchFile = Join-Path `
+            $env:GITHUB_WORKSPACE `
+            "artifact/wgc-first.patch"
+
+          git -C upstream diff "--output=$patchFile"
+
+          @"
+          Base version: CUA Driver 0.52.0
+          Architecture: Windows x86_64 MSVC
+          Patch: WGC-first window capture
+          Reference: https://github.com/trycua/cua/pull/3342
+          Status: Experimental, unsigned, not GUI validated
+          "@ | Set-Content artifact/BUILD_INFO.txt
+
+          Get-ChildItem artifact
+
+          Get-Content artifact/SHA256.txt
+
+      - name: Upload experimental binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: cua-driver-0.52.0-wgc-experimental-win64
+          path: artifact/
+          retention-days: 1
+          if-no-files-found: error
